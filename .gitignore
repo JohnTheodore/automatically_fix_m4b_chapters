@@ -1,0 +1,6 @@
+.DS_Store
+*.m4b
+chapters.txt
+*.json
+*.epub
+models/*
