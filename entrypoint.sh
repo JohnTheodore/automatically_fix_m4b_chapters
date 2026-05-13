@@ -10,24 +10,95 @@ ok()    { echo -e "${GREEN}[OK]${NC}    $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 err()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
-# ── Usage ─────────────────────────────────────────────────────────────────────
-if [[ $# -lt 1 ]]; then
-    echo -e "${BOLD}Usage:${NC} <file.m4b> <action> [file.epub] [--model=base]"
-    echo ""
-    echo "  analyze — Show current chapter metadata (default)"
-    echo "  detect  — Auto-detect chapters, then remux (one-shot fix)"
-    echo "  edit    — Generate editable chapters.txt from existing metadata"
-    echo "  repair  — Apply a hand-edited chapters.txt and remux"
-    echo ""
-    echo "  detect book.m4b book.epub   # best results with epub"
-    echo "  detect book.m4b             # narrator-only detection"
-    exit 1
+# ── Parse arguments flexibly (by type, not position) ──────────────────────────
+# Recognized:
+#   *.m4b         → audiobook file
+#   *.epub        → epub for gap-filling
+#   analyze|detect|edit|repair → action
+#   anything else → forwarded to detect_chapters.py (e.g. --model=small)
+M4B_FILE=""
+EPUB_FILE=""
+ACTION=""
+EXTRA_ARGS=()
+
+for arg in "$@"; do
+    case "$arg" in
+        *.m4b|*.M4B)                 M4B_FILE="$arg" ;;
+        *.epub|*.EPUB)               EPUB_FILE="$arg" ;;
+        analyze|detect|edit|repair)  ACTION="$arg" ;;
+        -h|--help|help)
+            echo -e "${BOLD}Usage:${NC} [file.m4b] [action] [file.epub] [--model=base]"
+            echo ""
+            echo "  All arguments are optional. With no args, this finds the .m4b"
+            echo "  (and optionally .epub) in the current directory and runs detect."
+            echo ""
+            echo "  Actions:"
+            echo "    detect   — Auto-detect chapters, then remux (default)"
+            echo "    analyze  — Show current chapter metadata"
+            echo "    edit     — Generate editable chapters.txt"
+            echo "    repair   — Apply a hand-edited chapters.txt and remux"
+            echo ""
+            echo "  Examples:"
+            echo "    (no args)                    # auto-find m4b + epub, detect"
+            echo "    analyze                      # auto-find m4b, just analyze"
+            echo "    book.m4b detect book.epub    # explicit"
+            exit 0
+            ;;
+        *)                           EXTRA_ARGS+=("$arg") ;;
+    esac
+done
+
+# ── Auto-detect m4b in /data if not provided ──────────────────────────────────
+if [[ -z "$M4B_FILE" ]]; then
+    shopt -s nullglob nocaseglob
+    matches=( *.m4b )
+    shopt -u nocaseglob
+    case ${#matches[@]} in
+        0)
+            err "No .m4b file found in current directory."
+            err "Mount a directory containing one, or pass the filename explicitly."
+            exit 1
+            ;;
+        1)
+            M4B_FILE="${matches[0]}"
+            info "Found m4b: $M4B_FILE"
+            ;;
+        *)
+            err "Multiple .m4b files found — please specify which one:"
+            printf '         %s\n' "${matches[@]}" >&2
+            exit 1
+            ;;
+    esac
 fi
 
-M4B_FILE="$1"
-ACTION="${2:-analyze}"
-shift 2 2>/dev/null || shift $# 2>/dev/null
-EXTRA_ARGS=("$@")
+# ── Default action ────────────────────────────────────────────────────────────
+ACTION="${ACTION:-detect}"
+
+# ── Auto-detect epub (only relevant for `detect`) ─────────────────────────────
+if [[ "$ACTION" == "detect" && -z "$EPUB_FILE" ]]; then
+    shopt -s nullglob nocaseglob
+    epubs=( *.epub )
+    shopt -u nocaseglob
+    case ${#epubs[@]} in
+        0)
+            info "No .epub found — narrator-only detection."
+            ;;
+        1)
+            EPUB_FILE="${epubs[0]}"
+            info "Found epub: $EPUB_FILE"
+            ;;
+        *)
+            warn "Multiple .epub files found — using narrator-only detection."
+            warn "Pass one explicitly to enable epub gap-filling:"
+            printf '         %s\n' "${epubs[@]}" >&2
+            ;;
+    esac
+fi
+
+# ── Hand the epub through to detect_chapters.py as a positional arg ───────────
+if [[ -n "$EPUB_FILE" ]]; then
+    EXTRA_ARGS=( "$EPUB_FILE" "${EXTRA_ARGS[@]}" )
+fi
 
 if [[ ! -f "$M4B_FILE" ]]; then
     err "File not found: $M4B_FILE"
