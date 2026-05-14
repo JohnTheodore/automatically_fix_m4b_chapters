@@ -160,7 +160,67 @@ def find_silences(audio_path, noise_db=-30, min_dur=1.5):
     return silences
 
 
-def snap_to_silence(t, silences, max_dist=15):
+def find_front_matter(transcript, before_time):
+    """Find front-matter sections (Foreword, Prologue, Introduction, etc.) that
+    occur before the first real chapter. Returns a list of hits with `title`
+    set to a human-readable section name.
+
+    If the first detected section isn't near time 0, prepends an "Introduction"
+    hit at 0 so the credits/title region also gets a chapter marker (MP4
+    chapter atoms extend the first marker back to 0 anyway — better to label
+    that span explicitly).
+
+    Falls back to a single "Front Matter" hit at 0 if nothing is detected in
+    the gap but the gap is significant.
+    """
+    info("Searching for front-matter sections before first chapter...")
+
+    # Order matters: more specific phrases first so "Note on the Text" wins
+    # over a bare "Note", etc.
+    patterns = [
+        (r"\bnote\s+on\s+the\s+text\b",       "Note on the Text"),
+        (r"\bauthor['\u2019]s\s+note\b",      "Author's Note"),
+        (r"\btranslator['\u2019]s\s+note\b",  "Translator's Note"),
+        (r"\bpreface\b",                      "Preface"),
+        (r"\bforeword\b",                     "Foreword"),
+        (r"\bprologue\b",                     "Prologue"),
+        (r"\bintroduction\b",                 "Introduction"),
+    ]
+    pats = [(re.compile(p, re.IGNORECASE), n) for p, n in patterns]
+
+    # First occurrence of each section name within [0, before_time)
+    found = {}  # name -> earliest time
+    for seg in transcript:
+        if seg["start"] >= before_time:
+            break
+        text = seg["text"]
+        for pat, name in pats:
+            if name in found:
+                continue
+            if pat.search(text):
+                found[name] = seg["start"]
+
+    items = sorted(found.items(), key=lambda x: x[1])  # (name, time) by time
+
+    # If the earliest detected section is more than ~30s into the audio,
+    # prepend an "Introduction" placeholder at time 0 (covers credits/title).
+    if items and items[0][1] > 30:
+        items.insert(0, ("Introduction", 0.0))
+    elif not items and before_time > 30:
+        # Nothing detected but the gap is big — single placeholder
+        items = [("Front Matter", 0.0)]
+
+    if items:
+        ok(f"Front matter: {len(items)} section(s)")
+        for name, t in items:
+            info(f"  {name} at {fmt(t)}")
+    else:
+        info("  (no significant front matter)")
+
+    return [{"time": t, "title": name, "source": "narrator"} for name, t in items]
+
+
+
     """Snap a timestamp to the end of the nearest preceding silence."""
     best, best_d = t, float("inf")
     for s in silences:
@@ -752,7 +812,10 @@ def write_chapters_txt(hits, silences, total_duration, path="chapters.txt"):
             start = snap_to_silence(h["time"], silences)
             end = snap_to_silence(hits[i+1]["time"], silences) if i+1 < len(hits) else total_duration
             note = f"  # epub match ({h['score']:.2f})" if h.get("source") == "epub" else ""
-            if n_books > 1 and "book" in h and "book_chapter" in h:
+            if "title" in h:
+                # Front matter (Foreword, Prologue, etc.) — title is set explicitly
+                title = h["title"]
+            elif n_books > 1 and "book" in h and "book_chapter" in h:
                 title = f"Book {h['book']} Chapter {h['book_chapter']}"
             else:
                 title = f"Chapter {h['chapter_num']}"
@@ -905,6 +968,13 @@ def main():
                     new_hit["chapter_num"] = key
                 hits.append(new_hit)
                 ok(f"  {label} at {fmt(match['time'])}  (epub, score={match['score']:.2f})")
+
+    # ── Detect front matter (Foreword, Prologue, etc.) before first chapter ──
+    if hits:
+        first_time = min(h["time"] for h in hits)
+        if first_time > 30:
+            front_hits = find_front_matter(transcript, first_time)
+            hits.extend(front_hits)
 
     # ── Sort, re-number globally for multi-book, output ──
     hits.sort(key=lambda h: h["time"])
