@@ -165,66 +165,112 @@ def find_front_matter(transcript, before_time):
     occur before the first real chapter. Returns a list of hits with `title`
     set to a human-readable section name.
 
-    To filter out false positives (the narrator using these words in prose,
-    e.g. "the introduction of fire to the Shire"), a match must be a *short*
-    standalone announcement: the segment is under ~80 chars and the keyword
-    appears within the first ~40 chars (optionally after "The ").
+    Filter rule: a keyword matches if it appears either at the start of a
+    segment OR immediately after sentence-ending punctuation (``.`` ``!`` ``?``).
+    This distinguishes real announcements ("Prologue. Concerning Hobbits..."
+    or "...accessory volume. Prologue.") from prose mentions ("the prologue
+    of the book", "in the introduction to his Herb Law").
 
-    If the earliest detected section isn't near time 0, prepends an "Opening
-    Credits" hit at 0 so the credits/title region also gets a chapter marker
-    (MP4 chapter atoms extend the first marker back to 0 anyway — better to
-    label that span explicitly). Falls back to a single "Front Matter" hit
-    at 0 if nothing is detected but the gap is significant.
+    When a keyword appears mid-segment, the time of the announcement is
+    interpolated from the keyword's character position within the segment
+    text (using the segment's start and end timestamps from whisper).
+
+    Notable: ``Forward`` is treated as a transcription variant of ``Foreword``
+    — whisper frequently writes the homophone for this word.
+
+    If the earliest detected section isn't near 0, prepends an "Opening
+    Credits" hit (not "Introduction" — avoids name collision). Falls back
+    to a single "Front Matter" hit at 0 if nothing matches.
     """
     info("Searching for front-matter sections before first chapter...")
 
-    # Order matters: more specific phrases first.
-    patterns = [
-        (r"\bnote\s+on\s+the\s+text\b",       "Note on the Text"),
-        (r"\bauthor['\u2019]s\s+note\b",      "Author's Note"),
-        (r"\btranslator['\u2019]s\s+note\b",  "Translator's Note"),
-        (r"\bpreface\b",                      "Preface"),
-        (r"\bforeword\b",                     "Foreword"),
-        (r"\bprologue\b",                     "Prologue"),
-        (r"\bintroduction\b",                 "Introduction"),
+    keywords = [
+        (r"note\s+on\s+the\s+text",         "Note on the Text"),
+        (r"author['\u2019]s\s+note",        "Author's Note"),
+        (r"translator['\u2019]s\s+note",    "Translator's Note"),
+        (r"preface",                         "Preface"),
+        # Whisper often transcribes "Foreword" as the homophone "Forward".
+        (r"(?:foreword|forward)",            "Foreword"),
+        (r"prologue",                        "Prologue"),
+        (r"introduction",                    "Introduction"),
     ]
-    pats = [(re.compile(p, re.IGNORECASE), n) for p, n in patterns]
+    pats = [(re.compile(r"\b" + k + r"\b", re.IGNORECASE), name)
+            for k, name in keywords]
 
-    found = {}  # name -> earliest time
+    # Diagnostic dump — even when something matches, useful to see all
+    # keyword-containing segments in the gap.
+    diagnostic = []
+    any_kw = re.compile(
+        r"\b(?:foreword|forward|prologue|preface|introduction|"
+        r"note\s+on\s+the\s+text|author['\u2019]s\s+note)\b",
+        re.IGNORECASE,
+    )
+
+    def is_announcement(text, m):
+        """True if the keyword match `m` in `text` looks like a real
+        announcement (segment-initial or following sentence punctuation),
+        not a prose mention."""
+        if m.start() == 0:
+            return True
+        before = text[:m.start()].rstrip()
+        if before and before[-1] in ".!?":
+            return True
+        return False
+
+    def estimate_time(seg, kw_pos):
+        """Interpolate time within segment from keyword's character position."""
+        start = seg["start"]
+        end = seg.get("end", start)
+        text = seg.get("text", "")
+        if end > start and text and kw_pos < len(text):
+            return start + (kw_pos / len(text)) * (end - start)
+        return start
+
+    found = {}  # name -> (time, matched_text)
     for seg in transcript:
         if seg["start"] >= before_time:
             break
         text = seg["text"].strip()
-        # Must be short — section announcements are standalone utterances, not
-        # paragraphs of prose containing the keyword.
-        if len(text) > 80:
-            continue
-        # And the keyword has to appear near the start of the segment.
-        head = text[:40]
+
+        if len(diagnostic) < 10 and any_kw.search(text):
+            diagnostic.append((seg["start"], text[:80]))
+
         for pat, name in pats:
             if name in found:
                 continue
-            if pat.search(head):
-                found[name] = seg["start"]
+            for m in pat.finditer(text):
+                if is_announcement(text, m):
+                    t = estimate_time(seg, m.start())
+                    # Highlight the matched region in the snippet
+                    snippet_start = max(0, m.start() - 15)
+                    snippet = text[snippet_start:m.start() + 45]
+                    found[name] = (t, snippet)
+                    break  # first announcement-shaped match wins
 
-    items = sorted(found.items(), key=lambda x: x[1])  # (name, time) by time
+    items = sorted(found.items(), key=lambda x: x[1][0])
 
-    # If the earliest detected section isn't near 0, prepend a placeholder
-    # for the opening credits/title region. Use "Opening Credits" rather than
-    # "Introduction" to avoid colliding with a genuine "Introduction" section.
-    if items and items[0][1] > 30:
-        items.insert(0, ("Opening Credits", 0.0))
+    if items and items[0][1][0] > 30:
+        items.insert(0, ("Opening Credits", (0.0, "")))
     elif not items and before_time > 30:
-        items = [("Front Matter", 0.0)]
+        items = [("Front Matter", (0.0, ""))]
 
     if items:
         ok(f"Front matter: {len(items)} section(s)")
-        for name, t in items:
-            info(f"  {name} at {fmt(t)}")
+        for name, (t, snippet) in items:
+            if snippet:
+                info(f"  {name} at {fmt(t)}  \"{snippet}\"")
+            else:
+                info(f"  {name} at {fmt(t)}")
     else:
         info("  (no significant front matter)")
 
-    return [{"time": t, "title": name, "source": "narrator"} for name, t in items]
+    if diagnostic:
+        info("  --- diagnostic: segments in this window containing keywords ---")
+        for t, snippet in diagnostic:
+            info(f"    {fmt(t)}  \"{snippet}\"")
+
+    return [{"time": t, "title": name, "source": "narrator"}
+            for name, (t, _) in items]
 
 
 def snap_to_silence(t, silences, max_dist=15):
@@ -804,6 +850,146 @@ def match_epub_to_transcript(ch_num, opening, transcript, time_lo, time_hi):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# AUDIT — refine each boundary with high-accuracy word-level transcription
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _audit_anchor(h):
+    """Return the lowercase anchor word to search for around a boundary, or
+    None if the hit shouldn't be audited (placeholders, etc.)."""
+    if "title" in h:
+        t = h["title"].lower()
+        if t in ("opening credits", "front matter"):
+            return None  # placeholders at t=0 — nothing to anchor on
+        return t.split()[0]  # "Note on the Text" → "note"
+    return "chapter"  # every actual chapter has "Chapter N" spoken at its start
+
+
+def _audit_label(h):
+    """Human-readable label for logging."""
+    if "title" in h:
+        return h["title"]
+    if "book" in h and "book_chapter" in h:
+        return f"Book {h['book']} Ch {h['book_chapter']}"
+    return f"Chapter {h.get('chapter_num', '?')}"
+
+
+def _find_anchor_time(segments, anchor, window_offset, current_t):
+    """Among all whole-word occurrences of the anchor (and known variants)
+    in the audited segments' word_timestamps, return the absolute time of
+    the one closest to `current_t`. Returns None if nothing matches."""
+    variants = {anchor}
+    if anchor == "foreword":
+        variants.add("forward")  # whisper homophone — same as the main detector
+
+    candidates = []
+    for seg in segments:
+        for word in (seg.words or []):
+            w = word.word.strip().lower().strip(".,;:!?\"'`-")
+            if w in variants:
+                candidates.append(window_offset + word.start)
+
+    if not candidates:
+        return None
+    return min(candidates, key=lambda t: abs(t - current_t))
+
+
+def audit_boundaries(hits, audio_path, model_dir,
+                     audit_model="large-v3-turbo",
+                     window_before=30, window_after=60):
+    """For each chapter hit, re-transcribe a small window around its current
+    boundary with a high-accuracy model + word-level timestamps, then shift
+    `hit["time"]` to the precise onset of the anchor word ("chapter",
+    "foreword", "prologue", ...).
+
+    Placeholders at t < 1.0 (Opening Credits / Front Matter at 0:00) are
+    skipped — there's no anchor word to align them to.
+
+    Audit failures (anchor not found, ffmpeg or transcribe error) leave the
+    original boundary untouched and log a warning. Worst case: audit is a
+    no-op for that boundary.
+    """
+    from faster_whisper import WhisperModel
+
+    targets = [h for h in hits
+               if h["time"] >= 1.0 and _audit_anchor(h) is not None]
+    if not targets:
+        info("Audit: nothing to refine")
+        return
+
+    info(f"Auditing {len(targets)} boundaries with model '{audit_model}' "
+         f"(window -{window_before}s / +{window_after}s)...")
+
+    local = os.path.join(model_dir, audit_model)
+    model_ref = local if os.path.isdir(local) else audit_model
+    if model_ref == audit_model:
+        info(f"  Downloading audit model '{audit_model}' (one-time, ~1.6 GB)...")
+    model = WhisperModel(model_ref, device="cpu", compute_type="int8",
+                         download_root=model_dir)
+
+    tmp = tempfile.mkdtemp(prefix="m4b_audit_")
+    shifts = []
+    try:
+        for h in targets:
+            old_time = h["time"]
+            anchor = _audit_anchor(h)
+            label = _audit_label(h)
+
+            start_s = max(0.0, old_time - window_before)
+            dur_s = window_before + window_after
+            wav = os.path.join(tmp, "win.wav")
+
+            try:
+                subprocess.run([
+                    "ffmpeg", "-y", "-v", "quiet",
+                    "-ss", str(start_s), "-t", str(dur_s),
+                    "-i", audio_path,
+                    "-ar", "16000", "-ac", "1", "-f", "wav", wav,
+                ], check=True, stderr=subprocess.DEVNULL)
+            except subprocess.CalledProcessError:
+                warn(f"  {label}: ffmpeg extract failed, keeping {fmt(old_time)}")
+                continue
+
+            try:
+                segs_gen, _ = model.transcribe(
+                    wav, language="en", beam_size=1, word_timestamps=True,
+                )
+                segments = list(segs_gen)  # materialize generator
+            except Exception as e:
+                warn(f"  {label}: transcribe failed ({e}), keeping {fmt(old_time)}")
+                if os.path.exists(wav):
+                    os.remove(wav)
+                continue
+
+            if os.path.exists(wav):
+                os.remove(wav)
+
+            new_time = _find_anchor_time(segments, anchor, start_s, old_time)
+
+            if new_time is None:
+                warn(f"  {label}: anchor '{anchor}' not found in window, "
+                     f"keeping {fmt(old_time)}")
+                continue
+
+            delta = new_time - old_time
+            shifts.append(delta)
+            h["time"] = new_time
+            sign = "+" if delta >= 0 else ""
+            info(f"  {label}: {fmt(old_time)} → {fmt(new_time)}  "
+                 f"({sign}{delta:.2f}s)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    if shifts:
+        import statistics
+        mean_abs = statistics.mean(abs(s) for s in shifts)
+        max_abs = max(abs(s) for s in shifts)
+        ok(f"Audit complete: {len(shifts)} boundaries refined  "
+           f"(mean |shift| {mean_abs:.2f}s, max {max_abs:.2f}s)")
+    else:
+        info("Audit complete: no boundaries shifted")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # CHAPTERS.TXT OUTPUT
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -837,14 +1023,19 @@ def write_chapters_txt(hits, silences, total_duration, path="chapters.txt"):
 
 def main():
     if len(sys.argv) < 2:
-        print(f"{B}Usage:{N} detect_chapters.py <file.m4b> [file.epub] [--model=base]")
+        print(f"{B}Usage:{N} detect_chapters.py <file.m4b> [file.epub] "
+              f"[--model=base] [--audit-model=large-v3-turbo] [--no-audit]")
         sys.exit(1)
 
-    audio, epub, model_size, model_dir = sys.argv[1], None, "base", "/data/models"
+    audio, epub = sys.argv[1], None
+    model_size, model_dir = "base", "/data/models"
+    audit_model, do_audit = "large-v3-turbo", True
     for arg in sys.argv[2:]:
-        if arg.startswith("--model="):     model_size = arg.split("=",1)[1]
-        elif arg.startswith("--model-dir="): model_dir = arg.split("=",1)[1]
-        elif arg.endswith(".epub"):          epub = arg
+        if   arg.startswith("--model="):       model_size  = arg.split("=",1)[1]
+        elif arg.startswith("--model-dir="):   model_dir   = arg.split("=",1)[1]
+        elif arg.startswith("--audit-model="): audit_model = arg.split("=",1)[1]
+        elif arg == "--no-audit":              do_audit    = False
+        elif arg.endswith(".epub"):            epub        = arg
 
     # ── Validate inputs ──
     if not os.path.exists(audio):
@@ -989,6 +1180,12 @@ def main():
     if not hits:
         err("No chapters found. Try --model=small for better accuracy.")
         sys.exit(1)
+
+    # ── Audit: refine each boundary with high-accuracy word-level timestamps ──
+    if do_audit:
+        print()
+        audit_boundaries(hits, audio, model_dir, audit_model=audit_model)
+        hits.sort(key=lambda h: h["time"])  # in case audit shifted hits across
 
     # Recompute globally-sequential chapter_num after potential epub inserts
     if n_books > 1:
