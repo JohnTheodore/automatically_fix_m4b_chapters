@@ -922,7 +922,13 @@ def audit_boundaries(hits, audio_path, model_dir,
     local = os.path.join(model_dir, audit_model)
     model_ref = local if os.path.isdir(local) else audit_model
     if model_ref == audit_model:
-        info(f"  Downloading audit model '{audit_model}' (one-time, ~1.6 GB)...")
+        approx_sizes = {
+            "tiny": "75 MB", "base": "145 MB", "small": "488 MB",
+            "medium": "1.5 GB", "large-v3-turbo": "1.6 GB",
+            "large-v3": "3.0 GB", "large-v2": "3.0 GB",
+        }
+        size = approx_sizes.get(audit_model, "varies")
+        info(f"  Downloading audit model '{audit_model}' (one-time, ~{size})...")
     model = WhisperModel(model_ref, device="cpu", compute_type="int8",
                          download_root=model_dir)
 
@@ -1024,12 +1030,12 @@ def write_chapters_txt(hits, silences, total_duration, path="chapters.txt"):
 def main():
     if len(sys.argv) < 2:
         print(f"{B}Usage:{N} detect_chapters.py <file.m4b> [file.epub] "
-              f"[--model=base] [--audit-model=large-v3-turbo] [--no-audit]")
+              f"[--model=base] [--audit-model=small] [--no-audit]")
         sys.exit(1)
 
     audio, epub = sys.argv[1], None
     model_size, model_dir = "base", "/data/models"
-    audit_model, do_audit = "large-v3-turbo", True
+    audit_model, do_audit = "small", True
     for arg in sys.argv[2:]:
         if   arg.startswith("--model="):       model_size  = arg.split("=",1)[1]
         elif arg.startswith("--model-dir="):   model_dir   = arg.split("=",1)[1]
