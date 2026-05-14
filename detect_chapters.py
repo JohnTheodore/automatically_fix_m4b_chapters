@@ -165,18 +165,20 @@ def find_front_matter(transcript, before_time):
     occur before the first real chapter. Returns a list of hits with `title`
     set to a human-readable section name.
 
-    If the first detected section isn't near time 0, prepends an "Introduction"
-    hit at 0 so the credits/title region also gets a chapter marker (MP4
-    chapter atoms extend the first marker back to 0 anyway — better to label
-    that span explicitly).
+    To filter out false positives (the narrator using these words in prose,
+    e.g. "the introduction of fire to the Shire"), a match must be a *short*
+    standalone announcement: the segment is under ~80 chars and the keyword
+    appears within the first ~40 chars (optionally after "The ").
 
-    Falls back to a single "Front Matter" hit at 0 if nothing is detected in
-    the gap but the gap is significant.
+    If the earliest detected section isn't near time 0, prepends an "Opening
+    Credits" hit at 0 so the credits/title region also gets a chapter marker
+    (MP4 chapter atoms extend the first marker back to 0 anyway — better to
+    label that span explicitly). Falls back to a single "Front Matter" hit
+    at 0 if nothing is detected but the gap is significant.
     """
     info("Searching for front-matter sections before first chapter...")
 
-    # Order matters: more specific phrases first so "Note on the Text" wins
-    # over a bare "Note", etc.
+    # Order matters: more specific phrases first.
     patterns = [
         (r"\bnote\s+on\s+the\s+text\b",       "Note on the Text"),
         (r"\bauthor['\u2019]s\s+note\b",      "Author's Note"),
@@ -188,26 +190,31 @@ def find_front_matter(transcript, before_time):
     ]
     pats = [(re.compile(p, re.IGNORECASE), n) for p, n in patterns]
 
-    # First occurrence of each section name within [0, before_time)
     found = {}  # name -> earliest time
     for seg in transcript:
         if seg["start"] >= before_time:
             break
-        text = seg["text"]
+        text = seg["text"].strip()
+        # Must be short — section announcements are standalone utterances, not
+        # paragraphs of prose containing the keyword.
+        if len(text) > 80:
+            continue
+        # And the keyword has to appear near the start of the segment.
+        head = text[:40]
         for pat, name in pats:
             if name in found:
                 continue
-            if pat.search(text):
+            if pat.search(head):
                 found[name] = seg["start"]
 
     items = sorted(found.items(), key=lambda x: x[1])  # (name, time) by time
 
-    # If the earliest detected section is more than ~30s into the audio,
-    # prepend an "Introduction" placeholder at time 0 (covers credits/title).
+    # If the earliest detected section isn't near 0, prepend a placeholder
+    # for the opening credits/title region. Use "Opening Credits" rather than
+    # "Introduction" to avoid colliding with a genuine "Introduction" section.
     if items and items[0][1] > 30:
-        items.insert(0, ("Introduction", 0.0))
+        items.insert(0, ("Opening Credits", 0.0))
     elif not items and before_time > 30:
-        # Nothing detected but the gap is big — single placeholder
         items = [("Front Matter", 0.0)]
 
     if items:
@@ -220,7 +227,7 @@ def find_front_matter(transcript, before_time):
     return [{"time": t, "title": name, "source": "narrator"} for name, t in items]
 
 
-
+def snap_to_silence(t, silences, max_dist=15):
     """Snap a timestamp to the end of the nearest preceding silence."""
     best, best_d = t, float("inf")
     for s in silences:
