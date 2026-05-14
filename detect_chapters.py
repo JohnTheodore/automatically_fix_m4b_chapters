@@ -268,32 +268,56 @@ def find_narrator_chapters(transcript):
 # ═════════════════════════════════════════════════════════════════════════════
 
 class _HTMLText(HTMLParser):
+    """Extracts body text from an HTML/XHTML document.
+
+    Preserves a minimal record of structural headings (h1-h6) so callers can
+    look for chapter/book markers only in real headings, not in body prose
+    where references like "in Chapter 4..." would cause false positives.
+    """
+    _HEADINGS = {"h1","h2","h3","h4","h5","h6"}
+
     def __init__(self):
         super().__init__()
         self._out, self._skip = [], False
+        self.headings = []        # ordered list of heading text strings
+        self._h_depth = 0
+        self._h_buf = []
     def handle_starttag(self, tag, attrs):
         if tag in ("script","style"): self._skip = True
-        if tag in ("p","div","br","h1","h2","h3","h4","h5","h6"): self._out.append("\n")
+        if tag in ("p","div","br") or tag in self._HEADINGS:
+            self._out.append("\n")
+        if tag in self._HEADINGS:
+            self._h_depth += 1
+            self._h_buf = []
     def handle_endtag(self, tag):
         if tag in ("script","style"): self._skip = False
+        if tag in self._HEADINGS:
+            text = " ".join("".join(self._h_buf).split())
+            if text:
+                self.headings.append(text)
+            self._h_depth = max(0, self._h_depth - 1)
+            self._h_buf = []
     def handle_data(self, data):
-        if not self._skip: self._out.append(data)
+        if self._skip: return
+        if self._h_depth > 0:
+            self._h_buf.append(data)
+        self._out.append(data)
     def get_text(self): return "".join(self._out)
 
 
-def _epub_doc_text(zf, name):
-    """Read one file from the zip and extract its body text. Returns '' on error."""
+def _epub_doc_parse(zf, name):
+    """Read one file from the zip and parse it. Returns (headings, body_text)."""
     try:
         raw = zf.read(name).decode("utf-8", errors="replace")
     except (KeyError, UnicodeDecodeError):
-        return ""
+        return [], ""
     p = _HTMLText()
     p.feed(raw)
-    return p.get_text()
+    return p.headings, p.get_text()
 
 
 def _epub_spine_docs(zf):
-    """Walk the EPUB spine in proper reading order. Returns list of (name, body_text).
+    """Walk the EPUB spine. Returns list of (name, headings, body_text).
 
     Falls back to sorted filename order if the OPF can't be parsed.
     """
@@ -315,10 +339,12 @@ def _epub_spine_docs(zf):
             except KeyError:
                 continue
     if not opf_text:
-        # No OPF — fall back to sorted filename order
-        return [(n, _epub_doc_text(zf, n))
-                for n in sorted(zf.namelist())
-                if n.lower().endswith((".xhtml", ".html", ".htm"))]
+        out = []
+        for n in sorted(zf.namelist()):
+            if n.lower().endswith((".xhtml", ".html", ".htm")):
+                hs, body = _epub_doc_parse(zf, n)
+                out.append((n, hs, body))
+        return out
 
     # manifest: id -> href (attrs can appear in either order; values may contain '/')
     manifest = {}
@@ -338,26 +364,206 @@ def _epub_spine_docs(zf):
             continue
         href = manifest[idref]
         full = os.path.normpath(os.path.join(opf_dir, href)).replace("\\", "/") if opf_dir else href
-        docs.append((full, _epub_doc_text(zf, full)))
+        hs, body = _epub_doc_parse(zf, full)
+        docs.append((full, hs, body))
     return docs
 
 
+# ── EPUB Table of Contents parsing ────────────────────────────────────────────
+# Two TOC formats coexist in the EPUB world:
+#   EPUB 2: toc.ncx (XML)            — nested <navPoint> tree
+#   EPUB 3: nav.xhtml (XHTML)        — nested <ol><li><a> tree
+# Both encode an ordered, possibly hierarchical list of (title, href) pointing
+# into spine documents. We extract this list with depth info so book/chapter
+# hierarchy can be reconstructed.
+
+class _NCXParser(HTMLParser):
+    """Walk a toc.ncx file and collect (depth, title, href) tuples in pre-order
+    (parents emitted before their children — the natural reading order)."""
+    def __init__(self):
+        super().__init__()
+        self.entries = []        # list of [depth, title, src] in pre-order
+        self._stack = []         # indices into self.entries for ancestors
+        self._captured = []      # has the title for each ancestor been captured?
+        self.depth = 0
+        self._in_text = False
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t == "navpoint":
+            self.depth += 1
+            self.entries.append([self.depth, "", ""])
+            self._stack.append(len(self.entries) - 1)
+            self._captured.append(False)
+        elif t == "text":
+            self._in_text = True
+        elif t == "content" and self._stack:
+            d = dict(attrs)
+            self.entries[self._stack[-1]][2] = d.get("src", "")
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "text":
+            self._in_text = False
+            if self._captured and not self._captured[-1]:
+                self._captured[-1] = True
+        elif t == "navpoint" and self._stack:
+            self._stack.pop()
+            self._captured.pop()
+            self.depth -= 1
+    def handle_data(self, data):
+        if not self._in_text or not self._stack:
+            return
+        if self._captured and not self._captured[-1]:
+            self.entries[self._stack[-1]][1] += data
+
+    def cleaned(self):
+        return [(d, " ".join(t.split()), h) for d, t, h in self.entries]
+
+
+class _NavXhtmlParser(HTMLParser):
+    """Walk an EPUB 3 nav.xhtml's toc <nav> and collect (depth, title, href)."""
+    def __init__(self):
+        super().__init__()
+        self.entries = []
+        self._in_toc = False                # are we inside <nav epub:type="toc">?
+        self._ol_depth = 0                  # nesting depth within toc
+        self._cur_href = None
+        self._cur_text = []
+        self._in_anchor = False
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        d = dict(attrs)
+        if t == "nav":
+            # EPUB 3 marks the toc with epub:type="toc"
+            if d.get("epub:type", "").strip() == "toc" or "toc" in (d.get("id") or "").lower():
+                self._in_toc = True
+        elif self._in_toc and t == "ol":
+            self._ol_depth += 1
+        elif self._in_toc and t == "a":
+            self._in_anchor = True
+            self._cur_href = d.get("href", "")
+            self._cur_text = []
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "nav" and self._in_toc:
+            self._in_toc = False
+        elif self._in_toc and t == "ol":
+            self._ol_depth = max(0, self._ol_depth - 1)
+        elif self._in_toc and t == "a" and self._in_anchor:
+            title = " ".join("".join(self._cur_text).split())
+            self.entries.append((self._ol_depth, title, self._cur_href or ""))
+            self._in_anchor = False
+            self._cur_href = None
+            self._cur_text = []
+    def handle_data(self, data):
+        if self._in_anchor:
+            self._cur_text.append(data)
+
+
+def _parse_epub_toc(zf):
+    """Try to parse the EPUB's table of contents. Returns [(depth, title, href), ...].
+
+    Searches for toc.ncx first (universally supported), then nav.xhtml (EPUB 3).
+    href values are resolved to full archive paths.
+    """
+    # Locate via OPF
+    opf_path, ncx_href, nav_href = None, None, None
+    try:
+        container = zf.read("META-INF/container.xml").decode("utf-8", errors="replace")
+        m = re.search(r'full-path="([^"]+)"', container)
+        if m:
+            opf_path = m.group(1)
+    except KeyError:
+        pass
+    if not opf_path:
+        for cand in ("content.opf", "OEBPS/content.opf", "OPS/content.opf"):
+            try:
+                zf.read(cand); opf_path = cand; break
+            except KeyError:
+                continue
+    if not opf_path:
+        return []
+
+    try:
+        opf = zf.read(opf_path).decode("utf-8", errors="replace")
+    except KeyError:
+        return []
+    opf_dir = os.path.dirname(opf_path)
+
+    # ncx: <spine toc="ncx_id">  + <item id="ncx_id" href="...">
+    spine_m = re.search(r'<spine\b[^>]*\btoc="([^"]+)"', opf)
+    if spine_m:
+        ncx_id = spine_m.group(1)
+        href_m = re.search(
+            r'<item\b[^>]*\bid="' + re.escape(ncx_id) + r'"[^>]*\bhref="([^"]+)"', opf
+        ) or re.search(
+            r'<item\b[^>]*\bhref="([^"]+)"[^>]*\bid="' + re.escape(ncx_id) + r'"', opf
+        )
+        if href_m:
+            ncx_href = href_m.group(1)
+
+    # EPUB 3 nav: <item properties="nav" href="...">
+    nav_m = re.search(r'<item\b[^>]*\bproperties="[^"]*\bnav\b[^"]*"[^>]*\bhref="([^"]+)"', opf)
+    if not nav_m:
+        nav_m = re.search(r'<item\b[^>]*\bhref="([^"]+)"[^>]*\bproperties="[^"]*\bnav\b[^"]*"', opf)
+    if nav_m:
+        nav_href = nav_m.group(1)
+
+    def _resolve(href):
+        full = os.path.normpath(os.path.join(opf_dir, href)) if opf_dir else href
+        return full.replace("\\", "/")
+
+    # Try NCX
+    if ncx_href:
+        ncx_path = _resolve(ncx_href)
+        try:
+            ncx_text = zf.read(ncx_path).decode("utf-8", errors="replace")
+            p = _NCXParser(); p.feed(ncx_text)
+            entries = p.cleaned()
+            if entries:
+                ncx_dir = os.path.dirname(ncx_path)
+                return [(d, t, _resolve_from(ncx_dir, h)) for (d, t, h) in entries]
+        except KeyError:
+            pass
+
+    # Try EPUB 3 nav
+    if nav_href:
+        nav_path = _resolve(nav_href)
+        try:
+            nav_text = zf.read(nav_path).decode("utf-8", errors="replace")
+            p = _NavXhtmlParser(); p.feed(nav_text)
+            if p.entries:
+                nav_dir = os.path.dirname(nav_path)
+                return [(d, t, _resolve_from(nav_dir, h)) for (d, t, h) in p.entries]
+        except KeyError:
+            pass
+
+    return []
+
+
+def _resolve_from(base_dir, href):
+    """Resolve an href relative to base_dir, stripping any #fragment."""
+    href = href.split("#", 1)[0]
+    if not href:
+        return ""
+    full = os.path.normpath(os.path.join(base_dir, href)) if base_dir else href
+    return full.replace("\\", "/")
+
+
 def extract_epub_openings(epub_path):
-    """Extract chapter opening text from an EPUB, handling multi-book structures.
+    r"""Extract chapter opening text from an EPUB, handling multi-book structures.
 
     Returns:
       - {(book, chapter): opening_text}  for multi-book epubs (e.g., FOTR)
       - {chapter: opening_text}          for single-book epubs (back-compat)
 
-    Strategy:
-      1. Walk the OPF spine in reading order (falls back to sorted filenames).
-      2. For each document, look for a "Chapter N" heading in its body text.
-      3. Detect book/part boundaries when chapter numbers reset *or* when a
-         "Book N" / "Part N" / "Volume N" marker appears in the body text.
+    Strategy (try in order, use the first one that returns chapters):
+      1. TOC-based: parse toc.ncx or nav.xhtml — most robust, the canonical source
+         of chapter structure in every EPUB.
+      2. Heading-based: search <h1>–<h6> tags in spine documents.
+      3. Filename-regex: legacy fallback, looks for ``_c\d+[_.]`` in filenames.
     """
     info("Extracting chapter openings from epub...")
 
-    # Number-word recognizers (digits, English words, simple Roman numerals)
     rn_map = {"i":1,"ii":2,"iii":3,"iv":4,"v":5,"vi":6,"vii":7,"viii":8,"ix":9,"x":10,
               "xi":11,"xii":12,"xiii":13,"xiv":14,"xv":15,"xvi":16,"xvii":17,"xviii":18,
               "xix":19,"xx":20,"xxi":21,"xxii":22}
@@ -371,73 +577,130 @@ def extract_epub_openings(epub_path):
     num_pat = (r"(\d+|[ivxIVX]+|one|two|three|four|five|six|seven|eight|nine|ten|"
                r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|"
                r"nineteen|twenty(?:[- ]?(?:one|two|three|four|five))?)")
+    book_re = re.compile(r"\b(?:Book|Part|Volume)\s+" + num_pat + r"\b", re.IGNORECASE)
+    chap_re = re.compile(r"\bChapter\s+" + num_pat + r"\b", re.IGNORECASE)
+
+    def extract_opening_words(body, heading_lines=()):
+        """Pull first ~30 words of real prose from body text."""
+        words = []
+        for line in body.split("\n"):
+            line = line.strip()
+            if not line or len(line.split()) < 4:
+                continue
+            if line in heading_lines:
+                continue
+            if re.match(r"^\s*(chapter|book|part|volume)\s+", line, re.IGNORECASE):
+                continue
+            words.extend(line.split())
+            if len(words) >= 30:
+                break
+        return " ".join(words[:30]) if words else ""
 
     out = {}
-    book, prev_ch = 1, 0
-    seen_explicit_book = False
 
+    # ─── Strategy 1: TOC (toc.ncx or nav.xhtml) ───────────────────────────────
     with zipfile.ZipFile(epub_path) as zf:
-        for name, text in _epub_spine_docs(zf):
-            if not text or len(text.strip()) < 200:
-                continue  # skip cover/copyright/etc. — too short to be a chapter
+        toc = _parse_epub_toc(zf)
 
-            head = re.sub(r"\s+", " ", text).strip()[:2000]
+        if toc:
+            info(f"  TOC has {len(toc)} entries")
+            book, prev_ch = 1, 0
+            seen_explicit_book = False
+            last_book_depth = None   # depth of most recent Book/Part entry, if any
 
-            # Detect explicit Book/Part/Volume marker near the top of the document
-            bm = re.search(r"\b(?:Book|Part|Volume)\s+" + num_pat + r"\b", head, re.IGNORECASE)
-            if bm:
-                bn = parse_num(bm.group(1))
-                if bn and (bn != book or not seen_explicit_book):
-                    book = bn
+            for depth, title, href in toc:
+                if not href:
+                    continue
+
+                bm = book_re.search(title)
+                cm = chap_re.search(title)
+                book_only = bool(bm) and not cm
+
+                if bm:
+                    bn = parse_num(bm.group(1))
+                    if bn is not None and (bn != book or not seen_explicit_book):
+                        book = bn
+                        prev_ch = 0
+                        seen_explicit_book = True
+                    last_book_depth = depth
+
+                if book_only:
+                    continue  # book-section header, not a chapter
+
+                # Decide whether this entry is a chapter:
+                #   - explicit "Chapter N" in title, OR
+                #   - nested under a book marker (depth > last_book_depth)
+                # Otherwise treat as front matter and skip.
+                if cm:
+                    cn = parse_num(cm.group(1)) or (prev_ch + 1)
+                elif last_book_depth is not None and depth > last_book_depth:
+                    cn = prev_ch + 1
+                else:
+                    continue  # front matter (foreword, copyright, etc.)
+
+                if cn <= prev_ch and prev_ch > 0 and not bm:
+                    book += 1
                     prev_ch = 0
-                    seen_explicit_book = True
+                prev_ch = cn
 
-            # Detect chapter heading
-            cm = re.search(r"\bChapter\s+" + num_pat + r"\b", head, re.IGNORECASE)
-            if not cm:
-                continue
-            ch = parse_num(cm.group(1))
-            if ch is None:
-                continue
-
-            # Implicit book boundary: chapter number reset (e.g., 12 → 1)
-            if ch <= prev_ch and prev_ch > 0:
-                book += 1
-            prev_ch = ch
-
-            # Pull first ~30 words of body, skipping headings and the chapter title
-            words = []
-            for line in text.split("\n"):
-                line = line.strip()
-                if not line or len(line.split()) < 4:
+                try:
+                    _, body = _epub_doc_parse(zf, href)
+                except Exception:
+                    body = ""
+                if not body:
                     continue
-                if re.match(r"^\s*(chapter|book|part|volume)\s+", line, re.IGNORECASE):
-                    continue
-                words.extend(line.split())
-                if len(words) >= 30:
-                    break
-            if words:
-                out[(book, ch)] = " ".join(words[:30])
+                opening = extract_opening_words(body)
+                if opening:
+                    out[(book, cn)] = opening
+                    info(f"  TOC: \"{title[:50]}\" → Book {book} Ch {cn}")
 
-    if not out:
-        # Last-resort fallback: original filename-based regex (single-book)
-        with zipfile.ZipFile(epub_path) as zf:
+        # ─── Strategy 2: heading-based (only if TOC produced nothing) ─────────
+        if not out:
+            warn("TOC parsing found no chapters; trying heading-based detection")
+            spine = _epub_spine_docs(zf)
+            book, prev_ch = 1, 0
+            seen_explicit_book = False
+            skipped = 0
+            for name, headings, body in spine:
+                if not body or len(body.strip()) < 200:
+                    skipped += 1; continue
+                book_num, chap_num = None, None
+                for h in headings:
+                    if book_num is None:
+                        bm = book_re.search(h)
+                        if bm: book_num = parse_num(bm.group(1))
+                    if chap_num is None:
+                        cm = chap_re.search(h)
+                        if cm: chap_num = parse_num(cm.group(1))
+                    if book_num is not None and chap_num is not None:
+                        break
+                if book_num is not None and (book_num != book or not seen_explicit_book):
+                    book = book_num; prev_ch = 0; seen_explicit_book = True
+                if chap_num is None:
+                    skipped += 1; continue
+                if chap_num <= prev_ch and prev_ch > 0 and book_num is None:
+                    book += 1
+                prev_ch = chap_num
+                hl = {h.strip() for h in headings}
+                opening = extract_opening_words(body, hl)
+                if opening:
+                    out[(book, chap_num)] = opening
+                    info(f"  Heading: {os.path.basename(name)} → Book {book} Ch {chap_num}")
+            if skipped:
+                info(f"  Skipped {skipped} non-chapter document(s)")
+
+        # ─── Strategy 3: filename regex (last resort) ─────────────────────────
+        if not out:
+            warn("Heading detection also found nothing; trying filename regex")
             for name in sorted(zf.namelist()):
                 m = re.search(r"_c(\d+)[_.]", name)
                 if not m:
                     continue
                 ch = int(m.group(1))
-                text = _epub_doc_text(zf, name)
-                words = []
-                for line in text.split("\n"):
-                    line = line.strip()
-                    if not line or len(line.split()) < 4:
-                        continue
-                    words.extend(line.split())
-                    if len(words) >= 30:
-                        break
-                if words:
-                    out[(1, ch)] = " ".join(words[:30])
+                _, body = _epub_doc_parse(zf, name)
+                opening = extract_opening_words(body)
+                if opening:
+                    out[(1, ch)] = opening
 
     n_books = max((k[0] for k in out), default=1)
     if n_books > 1:
@@ -563,7 +826,6 @@ def main():
             # Resolve label + lookup key + search window depending on single/multi-book
             if n_books > 1:
                 bk, ch = key
-                lookup = (bk, ch) if epub_is_multi else ch
                 label = f"Book {bk} Ch {ch}"
                 lo, hi = 0.0, total_duration
                 for h in hits_by_time:
@@ -571,9 +833,24 @@ def main():
                         lo = max(lo, h["time"])
                     elif (h["book"], h["book_chapter"]) > (bk, ch):
                         hi = min(hi, h["time"]); break
+
+                # Try lookup in epub: (book, ch) first, then global-flat numbering
+                # (some epubs number chapters sequentially across books 1..N).
+                lookup = None
+                if epub_is_multi and (bk, ch) in openings:
+                    lookup = (bk, ch)
+                elif not epub_is_multi:
+                    # Compute global number = chapters in books before this one + ch
+                    chapters_per_book = {}
+                    for h in hits:
+                        chapters_per_book[h["book"]] = max(
+                            chapters_per_book.get(h["book"], 0), h["book_chapter"])
+                    global_n = sum(chapters_per_book.get(b, 0) for b in range(1, bk)) + ch
+                    if global_n in openings:
+                        lookup = global_n
             else:
                 ch = key
-                lookup = ch
+                lookup = ch if ch in openings else None
                 label = f"Chapter {ch}"
                 lo, hi = 0.0, total_duration
                 for h in hits_by_time:
@@ -582,7 +859,7 @@ def main():
                     elif h["chapter_num"] > ch:
                         hi = min(hi, h["time"]); break
 
-            if lookup not in openings:
+            if lookup is None or lookup not in openings:
                 warn(f"  {label}: not in epub")
                 continue
 
