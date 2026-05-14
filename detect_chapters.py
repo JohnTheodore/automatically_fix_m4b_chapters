@@ -175,38 +175,91 @@ def snap_to_silence(t, silences, max_dist=15):
 # ═════════════════════════════════════════════════════════════════════════════
 
 def find_narrator_chapters(transcript):
-    """Search transcript for the narrator saying 'Chapter X'."""
+    """Search transcript for the narrator saying 'Chapter X'.
+
+    Handles multi-book audiobooks (e.g., LOTR FOTR = Book I + Book II, each
+    with its own Chapter 1..N) by detecting chapter-number resets in time
+    order and renumbering globally.
+
+    Also filters out spurious in-prose 'Chapter N' mentions (false positives
+    from the narrator referencing a chapter mid-text) by requiring chapter
+    numbers to advance monotonically within a book.
+    """
     info("Searching for narrator chapter announcements...")
-    hits = {}  # {chapter_num: {time, text}}
+    raw = []  # ALL hits, time-ordered, NOT deduped by number
 
     for i, seg in enumerate(transcript):
         lo = seg["text"].lower().strip()
-
         for word, num in _NW.items():
             if re.search(r'\bchapter\s+' + re.escape(word) + r'\b', lo):
-                t = seg["start"]
-                if num not in hits or t < hits[num]["time"]:
-                    hits[num] = {"chapter_num": num, "time": t, "text": seg["text"].strip(), "source": "narrator"}
+                raw.append({"time": seg["start"], "num": num, "text": seg["text"].strip()})
                 break
-
             # Cross-segment: previous ends with "chapter", current starts with number
             if i > 0:
                 prev = transcript[i-1]["text"].lower().strip()
                 if prev.endswith("chapter") and lo.startswith(word):
-                    t = transcript[i-1]["start"]
-                    if num not in hits or t < hits[num]["time"]:
-                        hits[num] = {"chapter_num": num, "time": t,
-                                     "text": transcript[i-1]["text"].strip()+" "+seg["text"].strip(),
-                                     "source": "narrator"}
+                    raw.append({"time": transcript[i-1]["start"], "num": num,
+                                "text": transcript[i-1]["text"].strip()+" "+seg["text"].strip()})
                     break
 
-    results = sorted(hits.values(), key=lambda h: h["time"])
-    if results:
-        ok(f"Found {len(results)} narrator chapter announcements")
-        for r in results:
-            info(f"  Chapter {r['chapter_num']:>2} at {fmt(r['time'])}  \"{r['text'][:60]}\"")
-    else:
+    if not raw:
         warn("No narrator chapter announcements found")
+        return []
+
+    raw.sort(key=lambda h: h["time"])
+
+    # Collapse near-duplicate hits (same announcement caught in adjacent segments)
+    collapsed = [raw[0]]
+    for h in raw[1:]:
+        if h["num"] == collapsed[-1]["num"] and h["time"] - collapsed[-1]["time"] < 30:
+            continue
+        collapsed.append(h)
+
+    # Filter spurious in-prose mentions: within a book, real chapter announcements
+    # arrive in increasing order (Ch N → Ch N+1, occasionally skipping if whisper
+    # misses one). A jump *backward* by more than a couple of slots is suspicious
+    # UNLESS it's a reset to a low number (book boundary).
+    cleaned, expected = [], 1
+    for h in collapsed:
+        if h["num"] == expected:
+            cleaned.append(h); expected += 1
+        elif expected > 1 and h["num"] <= 2:
+            # Book boundary — narrator started a new book at Ch 1 (or Ch 2 if Ch 1 missed)
+            cleaned.append(h); expected = h["num"] + 1
+        elif h["num"] > expected and h["num"] - expected <= 3:
+            # Whisper missed a chapter or two — accept and fast-forward
+            warn(f"  Gap: jumped from expected Ch {expected} to Ch {h['num']} at {fmt(h['time'])}")
+            cleaned.append(h); expected = h["num"] + 1
+        else:
+            # Suspicious — looks like a false positive (mid-prose reference)
+            warn(f"  Ignoring 'Chapter {h['num']}' at {fmt(h['time'])} "
+                 f"(expected Ch {expected}); text: \"{h['text'][:50]}\"")
+
+    # Detect book boundaries via chapter-number resets, assign global numbering
+    results, book = [], 1
+    for h in cleaned:
+        if results and h["num"] <= results[-1]["book_chapter"]:
+            book += 1
+        results.append({
+            "chapter_num":  len(results) + 1,    # global, 1..N
+            "book":         book,
+            "book_chapter": h["num"],            # what the narrator said
+            "time":         h["time"],
+            "text":         h["text"],
+            "source":       "narrator",
+        })
+
+    n_books = max((r["book"] for r in results), default=0)
+    if n_books > 1:
+        ok(f"Found {len(results)} narrator chapter announcements across {n_books} books")
+    else:
+        ok(f"Found {len(results)} narrator chapter announcements")
+    for r in results:
+        if n_books > 1:
+            label = f"Ch {r['chapter_num']:>2}  (Book {r['book']} Ch {r['book_chapter']:>2})"
+        else:
+            label = f"Chapter {r['chapter_num']:>2}"
+        info(f"  {label}  at {fmt(r['time'])}  \"{r['text'][:55]}\"")
     return results
 
 
@@ -228,36 +281,171 @@ class _HTMLText(HTMLParser):
     def get_text(self): return "".join(self._out)
 
 
+def _epub_doc_text(zf, name):
+    """Read one file from the zip and extract its body text. Returns '' on error."""
+    try:
+        raw = zf.read(name).decode("utf-8", errors="replace")
+    except (KeyError, UnicodeDecodeError):
+        return ""
+    p = _HTMLText()
+    p.feed(raw)
+    return p.get_text()
+
+
+def _epub_spine_docs(zf):
+    """Walk the EPUB spine in proper reading order. Returns list of (name, body_text).
+
+    Falls back to sorted filename order if the OPF can't be parsed.
+    """
+    opf_text, opf_path = None, None
+    try:
+        container = zf.read("META-INF/container.xml").decode("utf-8", errors="replace")
+        m = re.search(r'full-path="([^"]+)"', container)
+        if m:
+            opf_path = m.group(1)
+            opf_text = zf.read(opf_path).decode("utf-8", errors="replace")
+    except KeyError:
+        pass
+    if not opf_text:
+        for cand in ("content.opf", "OEBPS/content.opf", "OPS/content.opf"):
+            try:
+                opf_text = zf.read(cand).decode("utf-8", errors="replace")
+                opf_path = cand
+                break
+            except KeyError:
+                continue
+    if not opf_text:
+        # No OPF — fall back to sorted filename order
+        return [(n, _epub_doc_text(zf, n))
+                for n in sorted(zf.namelist())
+                if n.lower().endswith((".xhtml", ".html", ".htm"))]
+
+    # manifest: id -> href (attrs can appear in either order; values may contain '/')
+    manifest = {}
+    for item_m in re.finditer(r'<item\b([^>]*?)/?>', opf_text):
+        attrs = item_m.group(1)
+        id_m = re.search(r'\bid="([^"]+)"', attrs)
+        href_m = re.search(r'\bhref="([^"]+)"', attrs)
+        if id_m and href_m:
+            manifest[id_m.group(1)] = href_m.group(1)
+
+    spine_ids = re.findall(r'<itemref\b[^>]*?\bidref="([^"]+)"', opf_text)
+    opf_dir = os.path.dirname(opf_path or "")
+
+    docs = []
+    for idref in spine_ids:
+        if idref not in manifest:
+            continue
+        href = manifest[idref]
+        full = os.path.normpath(os.path.join(opf_dir, href)).replace("\\", "/") if opf_dir else href
+        docs.append((full, _epub_doc_text(zf, full)))
+    return docs
+
+
 def extract_epub_openings(epub_path):
-    """Return {chapter_num: first_30_words_of_body} for each chapter in the epub."""
+    """Extract chapter opening text from an EPUB, handling multi-book structures.
+
+    Returns:
+      - {(book, chapter): opening_text}  for multi-book epubs (e.g., FOTR)
+      - {chapter: opening_text}          for single-book epubs (back-compat)
+
+    Strategy:
+      1. Walk the OPF spine in reading order (falls back to sorted filenames).
+      2. For each document, look for a "Chapter N" heading in its body text.
+      3. Detect book/part boundaries when chapter numbers reset *or* when a
+         "Book N" / "Part N" / "Volume N" marker appears in the body text.
+    """
     info("Extracting chapter openings from epub...")
-    chapters = {}
+
+    # Number-word recognizers (digits, English words, simple Roman numerals)
+    rn_map = {"i":1,"ii":2,"iii":3,"iv":4,"v":5,"vi":6,"vii":7,"viii":8,"ix":9,"x":10,
+              "xi":11,"xii":12,"xiii":13,"xiv":14,"xv":15,"xvi":16,"xvii":17,"xviii":18,
+              "xix":19,"xx":20,"xxi":21,"xxii":22}
+    def parse_num(s):
+        s = s.strip().lower()
+        if s in _NW:        return _NW[s]
+        if s in rn_map:     return rn_map[s]
+        try:                return int(s)
+        except ValueError:  return None
+
+    num_pat = (r"(\d+|[ivxIVX]+|one|two|three|four|five|six|seven|eight|nine|ten|"
+               r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|"
+               r"nineteen|twenty(?:[- ]?(?:one|two|three|four|five))?)")
+
+    out = {}
+    book, prev_ch = 1, 0
+    seen_explicit_book = False
 
     with zipfile.ZipFile(epub_path) as zf:
-        for name in sorted(zf.namelist()):
-            m = re.search(r'_c(\d+)[_.]', name)
-            if not m:
+        for name, text in _epub_spine_docs(zf):
+            if not text or len(text.strip()) < 200:
+                continue  # skip cover/copyright/etc. — too short to be a chapter
+
+            head = re.sub(r"\s+", " ", text).strip()[:2000]
+
+            # Detect explicit Book/Part/Volume marker near the top of the document
+            bm = re.search(r"\b(?:Book|Part|Volume)\s+" + num_pat + r"\b", head, re.IGNORECASE)
+            if bm:
+                bn = parse_num(bm.group(1))
+                if bn and (bn != book or not seen_explicit_book):
+                    book = bn
+                    prev_ch = 0
+                    seen_explicit_book = True
+
+            # Detect chapter heading
+            cm = re.search(r"\bChapter\s+" + num_pat + r"\b", head, re.IGNORECASE)
+            if not cm:
                 continue
-            ch = int(m.group(1))
+            ch = parse_num(cm.group(1))
+            if ch is None:
+                continue
 
-            p = _HTMLText()
-            p.feed(zf.read(name).decode("utf-8", errors="replace"))
+            # Implicit book boundary: chapter number reset (e.g., 12 → 1)
+            if ch <= prev_ch and prev_ch > 0:
+                book += 1
+            prev_ch = ch
 
-            # Grab first 30 words of real body text (skip short heading lines)
+            # Pull first ~30 words of body, skipping headings and the chapter title
             words = []
-            for line in p.get_text().split("\n"):
+            for line in text.split("\n"):
                 line = line.strip()
                 if not line or len(line.split()) < 4:
+                    continue
+                if re.match(r"^\s*(chapter|book|part|volume)\s+", line, re.IGNORECASE):
                     continue
                 words.extend(line.split())
                 if len(words) >= 30:
                     break
-
             if words:
-                chapters[ch] = " ".join(words[:30])
+                out[(book, ch)] = " ".join(words[:30])
 
-    ok(f"Found openings for {len(chapters)} chapters in epub")
-    return chapters
+    if not out:
+        # Last-resort fallback: original filename-based regex (single-book)
+        with zipfile.ZipFile(epub_path) as zf:
+            for name in sorted(zf.namelist()):
+                m = re.search(r"_c(\d+)[_.]", name)
+                if not m:
+                    continue
+                ch = int(m.group(1))
+                text = _epub_doc_text(zf, name)
+                words = []
+                for line in text.split("\n"):
+                    line = line.strip()
+                    if not line or len(line.split()) < 4:
+                        continue
+                    words.extend(line.split())
+                    if len(words) >= 30:
+                        break
+                if words:
+                    out[(1, ch)] = " ".join(words[:30])
+
+    n_books = max((k[0] for k in out), default=1)
+    if n_books > 1:
+        ok(f"Found openings for {len(out)} chapters across {n_books} books in epub")
+        return out
+    flat = {k[1]: v for k, v in out.items()}
+    ok(f"Found openings for {len(flat)} chapters in epub")
+    return flat
 
 
 def match_epub_to_transcript(ch_num, opening, transcript, time_lo, time_hi):
@@ -290,6 +478,8 @@ def match_epub_to_transcript(ch_num, opening, transcript, time_lo, time_hi):
 # ═════════════════════════════════════════════════════════════════════════════
 
 def write_chapters_txt(hits, silences, total_duration, path="chapters.txt"):
+    n_books = max((h.get("book", 1) for h in hits), default=1)
+
     with open(path, "w") as f:
         f.write("# M4B Chapter Markers (auto-detected)\n")
         f.write("# Format: START | END | TITLE\n")
@@ -298,8 +488,12 @@ def write_chapters_txt(hits, silences, total_duration, path="chapters.txt"):
         for i, h in enumerate(hits):
             start = snap_to_silence(h["time"], silences)
             end = snap_to_silence(hits[i+1]["time"], silences) if i+1 < len(hits) else total_duration
-            note = f"  # epub match ({h['score']:.2f})" if h["source"] == "epub" else ""
-            f.write(f"{fmt(start)} | {fmt(end)} | Chapter {h['chapter_num']}{note}\n")
+            note = f"  # epub match ({h['score']:.2f})" if h.get("source") == "epub" else ""
+            if n_books > 1 and "book" in h and "book_chapter" in h:
+                title = f"Book {h['book']} Chapter {h['book_chapter']}"
+            else:
+                title = f"Chapter {h['chapter_num']}"
+            f.write(f"{fmt(start)} | {fmt(end)} | {title}{note}\n")
 
     ok(f"Written: {path} ({len(hits)} chapters)")
 
@@ -336,70 +530,131 @@ def main():
 
     # ── Find chapters from narrator ──
     hits = find_narrator_chapters(transcript)
-    found = {h["chapter_num"] for h in hits}
+    n_books = max((h.get("book", 1) for h in hits), default=1)
 
-    # ── Determine what's missing ──
-    if found:
-        missing = sorted(set(range(min(found), max(found)+1)) - found)
+    # ── Determine what's missing (per-book if multi-book) ──
+    # missing_keys is a list of identifiers for what's missing. For single-book
+    # books these are just chapter numbers; for multi-book they're (book, ch) tuples.
+    if hits and n_books == 1:
+        found = {h["chapter_num"] for h in hits}
+        missing_keys = sorted(set(range(min(found), max(found)+1)) - found)
+    elif hits and n_books > 1:
+        # Per-book gap detection
+        per_book = {}
+        for h in hits:
+            per_book.setdefault(h["book"], set()).add(h["book_chapter"])
+        missing_keys = []
+        for bk, chs in sorted(per_book.items()):
+            for c in sorted(set(range(min(chs), max(chs)+1)) - chs):
+                missing_keys.append((bk, c))
     else:
-        missing = []
+        missing_keys = []
 
     # ── Fill gaps from epub ──
-    if missing and epub:
-        warn(f"Missing from narrator: {missing}")
+    filled = []  # list of keys we successfully filled
+
+    if missing_keys and epub:
+        warn(f"Missing from narrator: {missing_keys}")
         openings = extract_epub_openings(epub)
+        epub_is_multi = bool(openings) and isinstance(next(iter(openings)), tuple)
         hits_by_time = sorted(hits, key=lambda h: h["time"])
 
-        for ch in missing:
-            if ch not in openings:
-                warn(f"  Chapter {ch}: not in epub either")
+        for key in missing_keys:
+            # Resolve label + lookup key + search window depending on single/multi-book
+            if n_books > 1:
+                bk, ch = key
+                lookup = (bk, ch) if epub_is_multi else ch
+                label = f"Book {bk} Ch {ch}"
+                lo, hi = 0.0, total_duration
+                for h in hits_by_time:
+                    if (h["book"], h["book_chapter"]) < (bk, ch):
+                        lo = max(lo, h["time"])
+                    elif (h["book"], h["book_chapter"]) > (bk, ch):
+                        hi = min(hi, h["time"]); break
+            else:
+                ch = key
+                lookup = ch
+                label = f"Chapter {ch}"
+                lo, hi = 0.0, total_duration
+                for h in hits_by_time:
+                    if h["chapter_num"] < ch:
+                        lo = max(lo, h["time"])
+                    elif h["chapter_num"] > ch:
+                        hi = min(hi, h["time"]); break
+
+            if lookup not in openings:
+                warn(f"  {label}: not in epub")
                 continue
 
-            # Search window: between surrounding found chapters
-            lo, hi = 0.0, total_duration
-            for h in hits_by_time:
-                if h["chapter_num"] < ch:
-                    lo = max(lo, h["time"])
-                elif h["chapter_num"] > ch:
-                    hi = min(hi, h["time"])
-                    break
+            match = match_epub_to_transcript(label, openings[lookup], transcript, lo, hi)
+            if not match:
+                warn(f"  {label}: no confident match found in window {fmt(lo)}–{fmt(hi)}")
+                continue
 
-            match = match_epub_to_transcript(ch, openings[ch], transcript, lo, hi)
-            if match:
-                hits.append(match)
-                ok(f"  Chapter {ch:>2} at {fmt(match['time'])}  (epub, score={match['score']:.2f})")
-                ok(f"           \"{match['text'][:60]}\"")
+            new_hit = {
+                "time":   match["time"],
+                "text":   match["text"],
+                "source": "epub",
+                "score":  match["score"],
+            }
+            if n_books > 1:
+                new_hit["book"] = bk
+                new_hit["book_chapter"] = ch
             else:
-                warn(f"  Chapter {ch}: no confident match found")
+                new_hit["chapter_num"] = ch
+            hits.append(new_hit)
+            filled.append(key)
+            ok(f"  {label} at {fmt(match['time'])}  (epub, score={match['score']:.2f})")
+            ok(f"           \"{match['text'][:60]}\"")
 
-    elif missing and not epub:
-        warn(f"Missing chapters: {missing}")
+    elif missing_keys and not epub:
+        warn(f"Missing chapters: {missing_keys}")
         warn("Provide an epub to fill gaps: detect <file.m4b> <file.epub>")
 
-    elif not found and epub:
+    elif not hits and epub:
         # No narrator hits — try all chapters from epub
         warn("No narrator hits. Trying all chapters from epub...")
         openings = extract_epub_openings(epub)
-        for ch in sorted(openings):
-            match = match_epub_to_transcript(ch, openings[ch], transcript, 0, total_duration)
+        epub_is_multi = bool(openings) and isinstance(next(iter(openings)), tuple)
+        for key in sorted(openings):
+            label = (f"Book {key[0]} Ch {key[1]}" if epub_is_multi else f"Chapter {key}")
+            match = match_epub_to_transcript(label, openings[key], transcript, 0, total_duration)
             if match:
-                hits.append(match)
-                ok(f"  Chapter {ch:>2} at {fmt(match['time'])}  (epub, score={match['score']:.2f})")
+                new_hit = {"time": match["time"], "text": match["text"],
+                           "source": "epub", "score": match["score"]}
+                if epub_is_multi:
+                    new_hit["book"], new_hit["book_chapter"] = key
+                else:
+                    new_hit["chapter_num"] = key
+                hits.append(new_hit)
+                ok(f"  {label} at {fmt(match['time'])}  (epub, score={match['score']:.2f})")
 
-    # ── Sort and output ──
+    # ── Sort, re-number globally for multi-book, output ──
     hits.sort(key=lambda h: h["time"])
 
     if not hits:
         err("No chapters found. Try --model=small for better accuracy.")
         sys.exit(1)
 
-    all_nums = {h["chapter_num"] for h in hits}
-    still_missing = sorted(set(range(min(all_nums), max(all_nums)+1)) - all_nums)
+    # Recompute globally-sequential chapter_num after potential epub inserts
+    if n_books > 1:
+        for i, h in enumerate(hits):
+            h["chapter_num"] = i + 1
+
+    still_missing = [k for k in missing_keys if k not in filled]
     print()
     if still_missing:
-        warn(f"Still missing: {still_missing} — add manually to chapters.txt")
+        if n_books > 1:
+            warn(f"Still missing {len(still_missing)} chapter(s) — add manually to chapters.txt:")
+            for bk, c in still_missing:
+                warn(f"  Book {bk} Chapter {c}")
+        else:
+            warn(f"Still missing: {still_missing} — add manually to chapters.txt")
     else:
-        ok(f"All chapters {min(all_nums)}–{max(all_nums)} found!")
+        if n_books > 1:
+            ok(f"All chapters found across {n_books} books ({len(hits)} total)")
+        else:
+            ok(f"All chapters 1–{len(hits)} found!")
 
     write_chapters_txt(hits, silences, total_duration)
 

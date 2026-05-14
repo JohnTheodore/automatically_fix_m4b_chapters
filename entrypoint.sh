@@ -51,8 +51,16 @@ done
 # ── Auto-detect m4b in /data if not provided ──────────────────────────────────
 if [[ -z "$M4B_FILE" ]]; then
     shopt -s nullglob nocaseglob
-    matches=( *.m4b )
-    shopt -u nocaseglob
+    all_m4bs=( *.m4b )
+    shopt -u nullglob nocaseglob
+    # Exclude our own outputs so re-runs don't trip on the previous result
+    matches=()
+    shopt -s nocasematch
+    for f in "${all_m4bs[@]}"; do
+        [[ "$f" == *_fixed.m4b ]] && continue
+        matches+=( "$f" )
+    done
+    shopt -u nocasematch
     case ${#matches[@]} in
         0)
             err "No .m4b file found in current directory."
@@ -78,7 +86,7 @@ ACTION="${ACTION:-detect}"
 if [[ "$ACTION" == "detect" && -z "$EPUB_FILE" ]]; then
     shopt -s nullglob nocaseglob
     epubs=( *.epub )
-    shopt -u nocaseglob
+    shopt -u nullglob nocaseglob
     case ${#epubs[@]} in
         0)
             info "No .epub found — narrator-only detection."
@@ -170,7 +178,7 @@ PYEOF
         -map_metadata 1 \
         -map_chapters 1 \
         -map 0:a \
-        -map 0:v? \
+        -map "0:v?" \
         -c copy \
         -f mp4 \
         "$output" \
